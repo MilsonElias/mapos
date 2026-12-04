@@ -2,7 +2,7 @@
 
 Este guia leva uma instalação da série 5 para a v6. Quem ainda está na 4.x segue antes o [guia 4.x → v5](migracao-4x-para-5.md) e depois este.
 
-A v6 não muda a interface nem os dados do painel. A mudança que quebra compatibilidade é na API: **a API v1 (`/api/v1`) foi removida** e substituída pela v2 (`/api/v2`). Quem não usa a API, nem o aplicativo do Map-OS, só precisa rodar a atualização do banco.
+A v6 traz a API v2 e os status da OS configuráveis (tela nova em Configurações > Status da OS). A mudança que quebra compatibilidade é na API: **a API v1 (`/api/v1`) foi removida** e substituída pela v2 (`/api/v2`). Quem não usa a API, nem o aplicativo do Map-OS, e não lê o banco direto (relatório próprio, BI, integração por SQL), só precisa rodar a atualização do banco: o painel continua igual até alguém configurar os status. Quem lê o banco direto tem uma troca a fazer, `os.status` virou `os.status_id` (veja "Status da OS").
 
 > Faça a atualização primeiro numa **cópia** do servidor e do banco, confira o resultado e só então repita em produção.
 
@@ -28,11 +28,38 @@ Variáveis que já existiam e **mudaram de comportamento**:
 
 ## 3. Migration
 
-Rode a atualização do banco (Configurações → Atualizar → "Atualizar banco de dados"). A v6 tem uma migration:
+Rode a atualização do banco (Configurações → Atualizar → "Atualizar banco de dados"). A v6 tem duas migrations:
 
 | Migration | O que faz |
 | --- | --- |
 | `create_api_sessoes` | Cria as sessões da API (`api_sessoes`), os refresh tokens rotativos (`api_tokens_renovacao`, só o hash) e os captchas do cadastro pela API (`api_captchas`, cada um vale uma tentativa). Apaga a tabela `api_refresh_tokens` e as colunas `token_versao` da v1: **quem estava logado no app entra de novo**. |
+| `create_os_status` | Status da OS configuráveis (veja "Status da OS" abaixo): cria a tabela `os_status` com os 9 status da v5 e troca a coluna de texto `os.status` por `os.status_id`. |
+
+### Status da OS
+
+Na v6 os status da OS ficam num cadastro (tabela `os_status`) e cada um pertence a uma **etapa** fixa (orçamento, aberta, em andamento, aguardando, finalizada, faturada, cancelada). É a etapa que decide as regras: OS fechada para edição, estoque devolvido no cancelamento, garantia, contadores do painel. Por isso um status pode ser renomeado sem mudar o que ele faz. Sem configurar nada, tudo fica como na v5. O que a migration faz:
+
+- **Status da v5:** os 9 entram com o mesmo nome, ordem e cor. A coluna "mostrar na listagem" de cada status vem da antiga configuração "Status mostrados na listagem de OS" (`os_status_list`), que sai da tela de Configurações.
+- **Nomes que não são da lista** (gravados pela API v1 ou por uma integração, como "Em garantia") viram status **inativos**, na etapa aberta. A OS continua mostrando o status dela, e ele aparece nos filtros como "(inativo)". Status vazio ou nulo vira "Sem status".
+- **`os.status` vira `os.status_id`**, chave estrangeira para `os_status`. Quem lê o banco direto (relatório próprio, BI, integração por SQL) troca `os.status` por um JOIN: `SELECT os.*, os_status.nome AS status FROM os JOIN os_status ON os_status.id = os.status_id`.
+- **Histórico de status** (`os_historico`): passa a guardar os ids (`status_anterior_id`, `status_novo_id`) e a origem de cada mudança (painel, aplicativo, área do cliente, faturamento, fatura excluída). Registros de OS já apagadas, que a v5 deixava para trás, são removidos (a quantidade vai para o log), e apagar uma OS passa a apagar o histórico dela.
+- **Configurações novas:** `os_status_inicial` (status de uma OS nova; na v5, "Aberto") e `os_status_faturar` (status aplicado ao Faturar; na v5, "Faturado").
+- **Tabelas antigas:** a `os_status` é criada com o mesmo charset e collation da tabela `os`, então funciona em bancos vindos da 4.x em `latin1`.
+
+Depois de atualizar, os status são configurados em **Configurações > Status da OS** (permissão "Configurar sistema", `cSistema`):
+
+- cadastrar, renomear, mudar a cor, ordenar, tirar da listagem sem filtro e desativar;
+- a etapa de um status não muda enquanto houver OS nele (crie outro status na etapa nova e passe as OS para ele);
+- excluir só um status sem OS e sem histórico; os outros podem ser desativados;
+- as etapas aberta, finalizada e cancelada mantêm sempre ao menos um status ativo;
+- as **regras**: o status de uma OS nova (fora das etapas faturada e cancelada) e o **status ao faturar** (fora das etapas orçamento e cancelada). Faturar para um status fora da etapa faturada, como "Finalizado", deixa a OS fechada como antes e mostra a marca "Faturada" ao lado do status.
+
+Cada mudança vai para a Auditoria.
+
+Diferenças de comportamento em relação à v5:
+
+- **Excluir a fatura de uma OS** (excluir o lançamento): a OS volta ao status que tinha antes do Faturar, se ninguém mudou o status depois. Se mudou, fica no status atual. Na v5 ela ia sempre para "Finalizado", o que ainda acontece quando o status é da etapa faturada e não há histórico do faturamento (OS faturadas antes da v6).
+- **Impressão térmica:** o PIX aparece nos status das etapas orçamento e finalizada, ou seja, também em "Negociação" (na v5, só em "Orçamento" e "Finalizado").
 
 Enquanto a migration não roda, a API responde `503` com `codigo: banco_desatualizado`.
 
@@ -52,12 +79,16 @@ O que muda para quem integra:
 - **Cobertura:** a v2 cobre todo o painel. Além do que a v1 tinha, há vendas, financeiro, cobranças, relatórios (JSON, PDF e XLSX), termos de garantia, arquivos, usuários, grupos de permissão, emitente, configurações, auditoria, fila de e-mails, backup e atualização do sistema.
 - **Permissões:** lidas do banco a cada chamada, como antes. Todas as rotas exigem a mesma permissão da tela equivalente do painel; `GET /emitente` exige `cEmitente`, `vOs` ou `vVenda`.
 - **Estoque:** igual ao painel. Incluir um produto sem saldo é recusado (`422`); reabrir uma OS ou venda cancelada debita o estoque mesmo que ele fique negativo.
+- **Status da OS:** configuráveis (veja "Status da OS" acima). A OS traz `status` (nome), `status_id` e `etapa`; para decidir regras, use a `etapa`, porque o nome pode ser trocado pelo usuário. `GET /os/opcoes` lista os status (`id`, `nome`, `etapa`, `cor`, `ativo`, `listar`) e os ids do status de uma OS nova e do Faturar. Na entrada, envie `status_id` (ou `status` pelo nome); a listagem filtra por `status`, `status_id` ou `etapa`. O histórico traz os ids e a `origem` de cada mudança.
 - **Endereços nas respostas** (`Location`, links de anexos, `servers` do OpenAPI) incluem o `index.php` quando a instalação não tem a regra de rewrite.
 - **Limite de requisições** (`API_RATE_LIMIT`) e **CORS** (`API_CORS_ORIGINS`) continuam no `.env`. Login, renovação, captcha e recuperação de senha têm um limite próprio, mais baixo.
 
 ## 5. Rollback
 
-Para voltar à 5.x: rode o `down` da `create_api_sessoes` (recria `api_refresh_tokens` e as colunas `token_versao`, vazias) ou restaure o backup do banco, e volte os arquivos da 5.x. Os logins feitos pela v2 se perdem; quem usa o app entra de novo.
+Para voltar à 5.x: rode o `down` da `create_os_status` e da `create_api_sessoes`, nessa ordem, ou restaure o backup do banco, e volte os arquivos da 5.x.
+
+- `create_os_status`: volta `os.status` e as colunas de texto do histórico, com os nomes de status atuais (os renomeados na v6 voltam com o nome novo; vazio e nulo voltam como "Sem status"). A origem das mudanças se perde.
+- `create_api_sessoes`: recria `api_refresh_tokens` e as colunas `token_versao`, vazias. Os logins feitos pela v2 se perdem; quem usa o app entra de novo.
 
 ## 6. Problemas comuns
 
@@ -68,3 +99,5 @@ Para voltar à 5.x: rode o `down` da `create_api_sessoes` (recria `api_refresh_t
 | A API responde `503` com `codigo: chave_insegura` | `API_JWT_KEY` vazia, com menos de 32 caracteres ou igual ao `.env.example`. Gere uma em Configurações → API. |
 | A API responde `503` com `codigo: banco_desatualizado` | Há migrations pendentes. Rode a atualização do banco (ou `POST /api/v2/sistema/banco`, com a permissão `cSistema`). |
 | Todo mundo precisou entrar de novo no app | Esperado: a `create_api_sessoes` apaga os refresh tokens da v1. |
+| Uma OS aparece com um status "(inativo)" ou "Sem status" | O status dela não era um dos 9 da v5 (gravado pela API v1 ou por integração) ou estava vazio. Escolha um status ativo ao editar a OS. |
+| Relatório próprio ou integração por SQL quebrou em `os.status` | A coluna virou `os.status_id`; use o JOIN com `os_status` descrito em "Status da OS". |

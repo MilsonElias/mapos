@@ -9,9 +9,39 @@ final class OrdemDeServico
 {
     private static array $cache = [];
 
+    /**
+     * Nomes de todos os status de OS (ativos e inativos), na ordem do cadastro
+     * (tabela os_status). Uma OS antiga pode estar num status inativo.
+     *
+     * @return list<string>
+     */
     public static function status(): array
     {
-        return array_keys(OS_STATUS_VARIANTES);
+        return array_map(static fn (object $s): string => $s->nome, osStatusLista());
+    }
+
+    /** Um status do cadastro (GET /os/opcoes). */
+    public static function schemaStatus(): Schema
+    {
+        return self::$cache['status'] ??= Schema::objeto([
+            'id' => Schema::inteiro()->obrigatorio(),
+            'nome' => Schema::texto()->obrigatorio(),
+            'etapa' => self::schemaEtapa()->obrigatorio(),
+            'cor' => Schema::enum(OS_STATUS_CORES)->obrigatorio(),
+            'ativo' => Schema::booleano()->obrigatorio()->descricao('Inativo: não pode ser escolhido, mas OS antigas podem estar nele.'),
+            'listar' => Schema::booleano()->obrigatorio()->descricao('Aparece na listagem de OS sem filtro.'),
+        ])->nome('StatusDaOs');
+    }
+
+    /** Etapa fixa do status: é ela que decide as regras (OS fechada, estoque, garantia). */
+    public static function schemaEtapa(): Schema
+    {
+        return Schema::enum(array_keys(OS_ETAPAS))->descricao('Etapa do status, que decide as regras: `faturada` e `cancelada` fecham a OS; entrar em `cancelada` devolve o estoque; `finalizada` e `faturada` contam a garantia.');
+    }
+
+    public static function statusDe(object $s): array
+    {
+        return ['id' => $s->id, 'nome' => $s->nome, 'etapa' => $s->etapa, 'cor' => $s->cor, 'ativo' => $s->ativo, 'listar' => $s->listar];
     }
 
     public static function schemaDesconto(): Schema
@@ -86,7 +116,10 @@ final class OrdemDeServico
     {
         return self::$cache['historico'] ??= Schema::objeto([
             'status_anterior' => Schema::texto()->anulavel()->obrigatorio(),
+            'status_anterior_id' => Schema::inteiro()->anulavel()->obrigatorio(),
             'status_novo' => Schema::texto()->obrigatorio(),
+            'status_novo_id' => Schema::inteiro()->obrigatorio(),
+            'origem' => Schema::enum(array_keys(OS_HISTORICO_ORIGENS))->obrigatorio()->descricao('De onde veio a mudança: painel, api (aplicativo), cliente (área do cliente), faturamento ou fatura_excluida.'),
             'autor' => Comuns::pessoa()->anulavel()->obrigatorio(),
             'data_hora' => Schema::dataHora()->obrigatorio(),
         ])->nome('HistoricoDeStatus');
@@ -97,6 +130,8 @@ final class OrdemDeServico
         return self::$cache['os'] ??= Schema::objeto([
             'id' => Schema::inteiro()->obrigatorio()->exemplo(42),
             'status' => Schema::enum(self::status())->obrigatorio(),
+            'status_id' => Schema::inteiro()->obrigatorio(),
+            'etapa' => self::schemaEtapa()->obrigatorio(),
             'cliente' => Cliente::referencia()->obrigatorio(),
             'tecnico' => Comuns::pessoa()->obrigatorio(),
             'data_inicial' => Schema::data()->anulavel()->obrigatorio(),
@@ -147,6 +182,8 @@ final class OrdemDeServico
         return self::$cache['resumo'] ??= Schema::objeto([
             'id' => Schema::inteiro()->obrigatorio(),
             'status' => Schema::texto()->obrigatorio(),
+            'status_id' => Schema::inteiro()->obrigatorio(),
+            'etapa' => self::schemaEtapa()->obrigatorio(),
             'cliente' => Comuns::pessoa()->obrigatorio(),
             'tecnico' => Comuns::pessoa()->anulavel()->obrigatorio(),
             'data_inicial' => Schema::data()->anulavel()->obrigatorio(),
@@ -164,12 +201,13 @@ final class OrdemDeServico
         $servicos = "(SELECT COALESCE(SUM({$valorServico}), 0) FROM servicos_os LEFT JOIN servicos ON servicos.idServicos = servicos_os.servicos_id WHERE servicos_os.os_id = os.idOs)";
 
         return $db
-            ->select('os.idOs, os.dataInicial, os.dataFinal, os.descricaoProduto, os.status, os.faturado, os.valor_desconto, os.clientes_id, os.usuarios_id, clientes.nomeCliente, usuarios.nome AS responsavel')
+            ->select('os.idOs, os.dataInicial, os.dataFinal, os.descricaoProduto, os.status_id, ' . OS_STATUS_CAMPOS . ', os.faturado, os.valor_desconto, os.clientes_id, os.usuarios_id, clientes.nomeCliente, usuarios.nome AS responsavel')
             ->select($produtos . ' AS totalProdutos', false)
             ->select($servicos . ' AS totalServicos', false)
             ->from('os')
             ->join('clientes', 'clientes.idClientes = os.clientes_id', 'left')
-            ->join('usuarios', 'usuarios.idUsuarios = os.usuarios_id', 'left');
+            ->join('usuarios', 'usuarios.idUsuarios = os.usuarios_id', 'left')
+            ->join('os_status', 'os_status.id = os.status_id', 'left');
     }
 
     public static function resumoDe(object $linha): array
@@ -180,6 +218,8 @@ final class OrdemDeServico
         return [
             'id' => (int) $linha->idOs,
             'status' => (string) $linha->status,
+            'status_id' => (int) $linha->status_id,
+            'etapa' => (string) osEtapa($linha),
             'cliente' => ['id' => (int) $linha->clientes_id, 'nome' => (string) ($linha->nomeCliente ?? '')],
             'tecnico' => $linha->usuarios_id ? ['id' => (int) $linha->usuarios_id, 'nome' => (string) ($linha->responsavel ?? '')] : null,
             'data_inicial' => Valor::data($linha->dataInicial ?? null),
@@ -201,12 +241,14 @@ final class OrdemDeServico
         return [
             'id' => $id,
             'status' => (string) $os->status,
+            'status_id' => (int) $os->status_id,
+            'etapa' => (string) osEtapa($os),
             'cliente' => Cliente::referenciaDe((int) $os->clientes_id, $os->nomeCliente ?? '', $os->documento ?? null, $os->email ?? null, $os->telefone_cliente ?? null, $os->celular_cliente ?? null),
             'tecnico' => ['id' => (int) $os->usuarios_id, 'nome' => (string) ($os->nome ?? '')],
             'data_inicial' => Valor::data($os->dataInicial),
             'data_final' => Valor::data($os->dataFinal),
             'garantia_dias' => Valor::inteiroOuNulo($os->garantia),
-            'garantia_ate' => osVencimentoGarantia($os->dataFinal, $os->garantia, $os->status),
+            'garantia_ate' => osVencimentoGarantia($os->dataFinal, $os->garantia, $os),
             'termo_garantia' => $os->garantias_id ? ['id' => (int) $os->garantias_id, 'referencia' => Valor::textoOuNulo($os->refGarantia ?? null)] : null,
             'descricao_produto' => Valor::textoDoEditor($os->descricaoProduto),
             'defeito' => Valor::textoDoEditor($os->defeito),
@@ -301,7 +343,10 @@ final class OrdemDeServico
     {
         return [
             'status_anterior' => Valor::textoOuNulo($linha->status_anterior),
+            'status_anterior_id' => Valor::inteiroOuNulo($linha->status_anterior_id ?? null),
             'status_novo' => (string) $linha->status_novo,
+            'status_novo_id' => (int) $linha->status_novo_id,
+            'origem' => array_key_exists($linha->origem ?? '', OS_HISTORICO_ORIGENS) ? $linha->origem : 'painel',
             'autor' => $linha->usuarios_id ? ['id' => (int) $linha->usuarios_id, 'nome' => (string) ($linha->autor ?? '')] : null,
             'data_hora' => Valor::dataHora($linha->data_hora),
         ];
